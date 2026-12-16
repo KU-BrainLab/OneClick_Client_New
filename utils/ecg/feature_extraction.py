@@ -20,7 +20,7 @@ from matplotlib.scale import FuncScale
 
 
 ######################## Custom Import ########################
-from .charts.radar_chart import radar_chart
+from .charts.radar_chart import radar_chart, MIN_COMPARE_NNI
 from .charts.heart_rate_heatplot import heart_rate_heatplot
 from .beats import (correct_beats, difference_stats, refine_rpeaks, sliding_rmssd,
                     legacy as hrv_legacy)
@@ -322,6 +322,8 @@ class ECGFeatureExtractor:
         if beats is None:
             return None
         t_ms, valid, diff_ok = beats
+        if valid.sum() - n_first < MIN_COMPARE_NNI:
+            return None                           # 비교할 것이 없다(마커가 하나뿐인 세션 등): radar 는 기준만 그린다
         rank = np.cumsum(valid) - 1               # 간격마다: 유효한 간격 가운데 몇 번째인가(0부터)
         return self._difference_stats(t_ms, diff_ok & (rank[:-1] >= n_first), 'Rest')
 

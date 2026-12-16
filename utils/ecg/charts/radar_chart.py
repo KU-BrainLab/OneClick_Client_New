@@ -11,6 +11,21 @@ from matplotlib.projections import register_projection
 from matplotlib.ticker import FixedLocator, LogFormatter, ScalarFormatter
 from matplotlib.scale import FuncScale
 
+# 비교 대상의 NN 간격이 이보다 적으면 비교하지 않고 기준(reference)만 그린다. 마커가 하나뿐인 세션은
+# Baseline 이 녹화 전체라 비교 대상('Rest' = Baseline 뒤 전부)이 비어 있고, pyhrv 가 빈 목록에서
+# 예외를 내 HRV 계산 전체가 빠졌다. 몇 개뿐인 간격으로 낸 비교 값도 뜻이 없다(30개 = 약 30초).
+MIN_COMPARE_NNI = 30
+
+
+def _count_nni(nni, rpeaks):
+    """NN 간격 개수 (nni 를 우선, 없으면 rpeaks 개수 - 1)."""
+    if nni is not None:
+        return len(nni)
+    if rpeaks is not None:
+        return max(len(rpeaks) - 1, 0)
+    return 0
+
+
 def radar_chart(nni=None,
                 rpeaks=None,
                 comparison_nni=None,
@@ -58,6 +73,9 @@ def radar_chart(nni=None,
         If True, shows plot figure (default: True).
     legend : bool, optional
         If true, add a legend with the computed results to the plot (default: True)
+    (Comparison series with fewer than MIN_COMPARE_NNI intervals, e.g. an empty or a missing one, are not compared:
+    the chart then shows the reference series alone and says so in the legend - 'no data' when there is none,
+    'too short' when there are a few - instead of raising.)
     reference_values, comparison_values : dict, optional
         Values the caller has already computed for some of the parameters (e.g. {'rmssd': 31.2}). They are used
         instead of computing the parameter from the NNI series, so that the chart shows the same numbers as the
@@ -83,8 +101,7 @@ def radar_chart(nni=None,
         If an error occurred during the computation of a parameter
     TypeError
         If no input data is provided for the baseline/reference NNI or R-peak series
-    TypeError
-        If no input data is provided for the comparison NNI or R-peak series
+    (No error for a missing or short comparison series: see MIN_COMPARE_NNI.)
     TypeError
         If no selection of pyHRV parameters is provided
     ValueError
@@ -140,7 +157,11 @@ def radar_chart(nni=None,
     else:
         nn = pyhrv.utils.check_input(nni, rpeaks)
 
-    if comparison_nni is not None and comparison_rpeaks is not None:
+    n_comparison = _count_nni(comparison_nni, comparison_rpeaks)
+    if n_comparison < MIN_COMPARE_NNI:
+        # 비교할 것이 없다(마커가 하나뿐인 세션의 'Rest' 등): 기준만 그린다
+        comp_nn = None
+    elif comparison_nni is not None and comparison_rpeaks is not None:
         raise TypeError("No input data provided for comparison NNI. Please specify the comarison NNI series.")
     else:
         comp_nn = pyhrv.utils.check_input(comparison_nni, comparison_rpeaks)
@@ -153,7 +174,7 @@ def radar_chart(nni=None,
                          "listed in the 'hrv_keys.json' file.")
 
     # Check for parameter that require a minimum duration to be computed & remove them if the criteria is not met
-    if nn.sum() / 1000. <= 600 or comp_nn.sum() / 1000. <= 600:
+    if nn.sum() / 1000. <= 600 or (comp_nn is not None and comp_nn.sum() / 1000. <= 600):
         for p in ['sdann', 'sdnn_index']:
             if p in parameters:
                 parameters.remove(p)
@@ -172,7 +193,8 @@ def radar_chart(nni=None,
         else:
             # Compute available parameters
             ref_params[p] = _compute_parameter(nn, p)
-            comp_params[p] = _compute_parameter(comp_nn, p)
+            if comp_nn is not None:
+                comp_params[p] = _compute_parameter(comp_nn, p)
             if reference_values is not None and p in reference_values:
                 ref_params[p] = reference_values[p]
             if comparison_values is not None and p in comparison_values:
@@ -180,9 +202,9 @@ def radar_chart(nni=None,
 
             # Check if any parameters could not be computed (returned as None or Nan) and remove them
             # (avoids visualization artifacts)
-            if np.isnan(ref_params[p]) or np.isnan(comp_params[p]):
+            if np.isnan(ref_params[p]) or (comp_nn is not None and np.isnan(comp_params[p])):
                 ref_params.pop(p)
-                comp_params.pop(p)
+                comp_params.pop(p, None)
                 warnings.warn("The parameter '%s' could not be computed and has been removed from the parameter list."
                               % p)
 
@@ -226,8 +248,8 @@ def radar_chart(nni=None,
     ax.yaxis.set_major_formatter(ScalarFormatter())
 
 
-    # Plot data
-    for i, vals in enumerate([ref_vals, com_vals]):
+    # Plot data (비교할 것이 없으면 기준만)
+    for i, vals in enumerate([ref_vals, com_vals] if comp_nn is not None else [ref_vals]):
         ax.plot(theta, vals, color=colors[i])
         ax.fill(theta, vals, color=colors[i], alpha=0.3)
 
@@ -250,17 +272,27 @@ def radar_chart(nni=None,
         for p in ref_params.keys():
             _add_legend("%s:" % para_func[p][1])
 
-        # Add list of comparison parameters
-        _add_legend(comparison_label, colors[1])
-        for p in ref_params.keys():
-            u = para_func[p][2] if para_func[p][2] != "-" else ""
-            _add_legend("%.2f%s vs. %.2f%s" % (ref_params[p], u, comp_params[p], u))
+        if comp_nn is None:
+            # 비교할 것이 없다: 기준의 값만 적고, 비교 열은 'no data'(없음) 또는 'too short'(몇 개뿐), 차이 열은 '-'
+            _add_legend("%s: %s" % (comparison_label, 'no data' if n_comparison == 0 else 'too short'))
+            for p in ref_params.keys():
+                u = para_func[p][2] if para_func[p][2] != "-" else ""
+                _add_legend("%.2f%s" % (ref_params[p], u))
+            _add_legend("")
+            for _ in ref_params.keys():
+                _add_legend("-")
+        else:
+            # Add list of comparison parameters
+            _add_legend(comparison_label, colors[1])
+            for p in ref_params.keys():
+                u = para_func[p][2] if para_func[p][2] != "-" else ""
+                _add_legend("%.2f%s vs. %.2f%s" % (ref_params[p], u, comp_params[p], u))
 
-        # Add relative differences
-        _add_legend("")
-        for i, _ in enumerate(ref_params.keys()):
-            val = com_vals[i] - 100
-            _add_legend("+%.2f%s" % (val, r"$\%$") if val > 0 else "%.2f%s" % (val, r"$\%$"))
+            # Add relative differences
+            _add_legend("")
+            for i, _ in enumerate(ref_params.keys()):
+                val = com_vals[i] - 100
+                _add_legend("+%.2f%s" % (val, r"$\%$") if val > 0 else "%.2f%s" % (val, r"$\%$"))
 
         ax_l.legend(handles=legend, ncol=3, frameon=False, loc=7)
         ax_l.axis('off')
