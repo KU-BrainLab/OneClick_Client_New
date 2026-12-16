@@ -6,6 +6,7 @@ from scipy.signal import butter, filtfilt
 
 from .crop import (FS, SKIP_SECONDS, EEG_COLS, cut_spans, split_spans_at,
                    trigger_rows, trigger_minutes)
+from .line_noise import strip_line_noise_rows
 
 
 def bandpass(x, lowcut=0.5, highcut=40.0, order=4):
@@ -84,6 +85,10 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
     written, even when nothing is flagged -- the caller feeds it to the EEG
     pipeline and cannot be left without a file.
 
+    The copy also has narrow line noise removed from the EEG columns (see
+    line_noise.py; ONECLICK_LINE_REMOVAL=0 turns that off). A recording without
+    such lines is written exactly as before.
+
     `max_removed_fraction` caps how much of the recording the crop may delete.
     amp_threshold is a fixed 200 uV (only grad_k self-calibrates via the MAD), so
     a session with a bad electrode or a different gain can flag ~100% of samples.
@@ -103,6 +108,13 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
     output_path = Path(output_path)
 
     arr = pd.read_csv(path, sep='\t', header=None).to_numpy(dtype=float)
+
+    # Narrow line noise (stimulator harmonics, the fs/4 device line) has to go
+    # *before* the cut. Cropping splices the recording at every seam, and a line
+    # loses its phase there: measured on the sample recordings a file carries
+    # 8-89 seams, so removing lines afterwards leaves a burst of residue at each.
+    arr = strip_line_noise_rows(arr, EEG_COLS, FS)
+
     bad, amp, grad = detect_noise(arr, amp_threshold, grad_k, window)
 
     spans = find_spans(bad, margin, min_gap)
