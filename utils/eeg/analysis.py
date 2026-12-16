@@ -23,7 +23,6 @@ from .eeg_analysis.brain_delta_power_topo import get_brain_delta_power_topo
 from .eeg_analysis.brain_delta_fc import get_brain_delta_connectivity
 from .eeg_analysis.phase_amplitude_coupling import get_phase_amplitude_coupling
 from .eeg_analysis.sleep_spindle_coupling import get_spindle_coupling_per_phase
-from .eeg_analysis.line_noise import strip_line_noise_raw
 ###############################################################
 
 mpl.rcParams['figure.constrained_layout.use'] = True
@@ -44,12 +43,6 @@ def main_analysis(path, trigger, sleep_model=DEFAULT_SLEEP_MODEL):
     data_ = mne.io.RawArray(eeg_data, info=eeg_info)
     data_.drop_channels(['O1', 'O2'])
     filter_data = data_.copy().filter(l_freq=0.5, h_freq=60.)
-
-    # 좁은 선 잡음(자극기 고조파, 장비의 31.25 Hz 선) 제거.
-    # 평소에는 auto_crop_csv 가 크롭 전에 이미 지웠으므로 여기서는 찾을 것이 없어
-    # 신호가 그대로 통과한다. 크롭을 끄거나(CROP_MODE=False) 크롭이 실패해 원본 csv 가
-    # 들어온 경우를 위해 둔다. ICA 앞에 두어 근육 성분 판정이 선에 끌려가지 않게 한다.
-    strip_line_noise_raw(filter_data)
 
     montage = mne.channels.make_standard_montage('standard_1020')
     filter_data.set_montage(montage)
