@@ -19,7 +19,9 @@ def radar_chart(nni=None,
                 reference_label='Reference',
                 comparison_label='Comparison',
                 save_path=None,
-                legend=True):
+                legend=True,
+                reference_values=None,
+                comparison_values=None):
     """Plots a radar chart of HRV parameters to visualize the evolution the parameters computed from a NNI series
     (e.g. extracted from an ECG recording while doing sports) compared to a reference/baseline NNI series (
     e.g. extracted from an ECG recording while at rest).
@@ -56,6 +58,11 @@ def radar_chart(nni=None,
         If True, shows plot figure (default: True).
     legend : bool, optional
         If true, add a legend with the computed results to the plot (default: True)
+    reference_values, comparison_values : dict, optional
+        Values the caller has already computed for some of the parameters (e.g. {'rmssd': 31.2}). They are used
+        instead of computing the parameter from the NNI series, so that the chart shows the same numbers as the
+        table next to it. (feature_extraction.py computes RMSSD, SDSD and pNN50 from the successive differences
+        of truly adjacent beats; computed from the NNI list they would differ wherever an interval was excluded.)
 
     Returns (biosppy.utils.ReturnTuple Object)
     ------------------------------------------
@@ -166,6 +173,10 @@ def radar_chart(nni=None,
             # Compute available parameters
             ref_params[p] = _compute_parameter(nn, p)
             comp_params[p] = _compute_parameter(comp_nn, p)
+            if reference_values is not None and p in reference_values:
+                ref_params[p] = reference_values[p]
+            if comparison_values is not None and p in comparison_values:
+                comp_params[p] = comparison_values[p]
 
             # Check if any parameters could not be computed (returned as None or Nan) and remove them
             # (avoids visualization artifacts)

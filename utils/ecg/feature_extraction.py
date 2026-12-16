@@ -22,6 +22,8 @@ from matplotlib.scale import FuncScale
 ######################## Custom Import ########################
 from .charts.radar_chart import radar_chart
 from .charts.heart_rate_heatplot import heart_rate_heatplot
+from .beats import (correct_beats, difference_stats, refine_rpeaks, sliding_rmssd,
+                    legacy as hrv_legacy)
 ###############################################################
 
 sns.set()
@@ -272,16 +274,82 @@ class ECGFeatureExtractor:
                    if len(self.filtered_trigger) > i + 1 else len(self.ecg))
         return self.feature_extract(self.ecg[start:end], phase=title)
 
+    def _beats(self, filtered_ecg, rpeaks, label, legacy=False):
+        """검출된 R-peak -> (보정된 시각 t_ms, 쓸 수 있는 간격 valid, 쓸 수 있는 연속 차 diff_ok).
+
+        노이즈 위 가짜 피크 제거 -> R-peak 시각을 표본 사이까지 다듬기 -> 아티팩트 보정(beats.py).
+        legacy=True 면 이전 계산이고 diff_ok 는 None 이다: 8 ms 격자, 250 ms 허용폭, 그리고 RMSSD 를 유효 간격
+        목록의 이웃끼리(제외된 간격을 건너뛰고) 구한다. ONECLICK_HRV_LEGACY=1 이거나 새 계산이 값을 내지
+        못했을 때 whole() 과 feature_extract() 가 그렇게 부른다.
+        """
+        detected = np.asarray(rpeaks)
+        rpeaks, n_noise = remove_noise_beats(filtered_ecg, rpeaks, self.sfreq)
+        if legacy:
+            t_ms, valid, n_fixed = correct_rpeak_artifacts(rpeaks, self.sfreq)
+            print(f'[{label}] beats={len(rpeaks)}, noise_removed={n_noise}, fixed={n_fixed}, '
+                  f'excluded={100 * (1 - valid.mean()):.2f}%')
+            return t_ms, valid, None
+        # 잡음으로 지운 검출의 자리도 넘긴다: 그 근처에서만 '연달아 놓친 박동' 규칙을 쓴다(beats._local)
+        t_ms, valid, n_fixed, info = correct_beats(refine_rpeaks(filtered_ecg, rpeaks), self.sfreq,
+                                                   removed=np.setdiff1d(detected, rpeaks))
+        diff_ok = info['diff_ok']
+        print(f'[{label}] beats={len(rpeaks)}, noise_removed={n_noise}, fixed={n_fixed} '
+              f"(inserted={info['n_inserted']}, deleted={info['n_deleted']}, moved={info['n_moved']}), "
+              f'excluded={100 * (1 - valid.mean()):.2f}%, '
+              f'differences_used={100 * diff_ok.mean() if diff_ok.size else 0:.2f}%')
+        return t_ms, valid, diff_ok
+
+    @staticmethod
+    def _difference_stats(t_ms, diff_ok, label):
+        """RMSSD·SDSD·NN50·pNN50 을 실제로 검출된, 정말 이웃한 박동끼리의 연속 차만으로 구한다 -> dict 또는 None.
+
+        pyhrv 에 NN 목록을 넘기면 제외된 간격을 건너뛴 두 간격의 차와, 끼워 넣거나 옮긴 박동이 낀 차까지 들어간다.
+        None 이면 호출한 쪽이 이전 방식(NN 목록의 이웃 차, pyhrv)으로 구한다: 이전 계산(ONECLICK_HRV_LEGACY=1)
+        이거나, 쓸 수 있는 연속 차가 2개도 안 되는 구간(잡음뿐)이다. 그런 구간에서도 예외를 내지 않는다 -
+        HRV 가 예외로 통째로 빠지면 EEG 가 phase 구분을 잃는다(main.py).
+        """
+        if diff_ok is None:
+            return None
+        diffs = np.diff(np.diff(t_ms))[diff_ok]
+        if diffs.size < 2:
+            print(f'[{label}] 쓸 수 있는 연속 차가 {diffs.size}개뿐 -> RMSSD·SDSD·pNN50 을 NN 목록의 이웃 차로 구함(이전 방식)')
+            return None
+        return difference_stats(diffs)
+
+    def _rest_stats(self, n_first):
+        """Baseline 의 비교 대상 'Rest'(전체 NN 목록에서 앞 n_first 개를 뺀 나머지)의 연속 차 값. 없으면 None."""
+        beats = getattr(self, 'whole_beats', None)
+        if beats is None:
+            return None
+        t_ms, valid, diff_ok = beats
+        rank = np.cumsum(valid) - 1               # 간격마다: 유효한 간격 가운데 몇 번째인가(0부터)
+        return self._difference_stats(t_ms, diff_ok & (rank[:-1] >= n_first), 'Rest')
+
     def whole(self):
         _, filtered_ecg, rpeaks = biosppy.signals.ecg.ecg(self.ecg, show=False, sampling_rate=self.sfreq)[:3]
 
-        # 노이즈 위 가짜 피크 제거 -> R-peak 시각 보정 + 아티팩트 interval 제외
-        rpeaks, n_noise = remove_noise_beats(filtered_ecg, rpeaks, self.sfreq)
-        t_ms, valid, n_fixed = correct_rpeak_artifacts(rpeaks, self.sfreq)
+        self.whole_beats = None
+        if not hrv_legacy():
+            # 새 계산이 실패하거나 NN 간격을 남기지 못하면(잡음뿐인 녹화) 이전 계산으로 구한다. 여기서 예외가
+            # 나가면 main.py 가 HRV 를 통째로 건너뛰고 EEG 는 phase 구분을 잃는다. 빈 NNI 는 화면이 그리지 못한다.
+            try:
+                t_ms, valid, diff_ok = self._beats(filtered_ecg, rpeaks, 'whole')
+                # RMSSD 시간 경과: 실제로 이웃한 박동의 연속 차만, 창 양 끝을 완만하게(beats.sliding_rmssd)
+                rmssd = sliding_rmssd(t_ms, valid, diff_ok, len(self.ecg), self.sfreq)
+                if valid.sum() >= 2:
+                    self.whole_beats = (t_ms, valid, diff_ok)
+                    # NNI 는 0.1 ms 까지만 보낸다(표본 사이까지 다듬은 값이라 자릿수가 길다)
+                    self.whole_nni = np.round(np.diff(t_ms)[valid], 1).tolist()
+                    return self.whole_nni, rmssd
+                why = 'NN 간격이 남지 않음'
+            except Exception as e:  # noqa: BLE001
+                why = f'{type(e).__name__}: {e}'
+            print(f'[whole] 새 계산으로 구하지 못해 이전 계산으로 구함 ({why})')
+
+        # ── 아래는 이전 계산(ONECLICK_HRV_LEGACY=1, 또는 새 계산이 값을 내지 못한 녹화) ──
+        t_ms, valid, _ = self._beats(filtered_ecg, rpeaks, 'whole', legacy=True)
         nni_all = np.diff(t_ms)
         self.whole_nni = nni_all[valid].tolist()
-        print(f'[whole] beats={len(rpeaks)}, noise_removed={n_noise}, fixed={n_fixed}, '
-              f'excluded={100 * (1 - valid.mean()):.2f}%')
 
         # 보정된 R-peak 위치 (샘플 단위, 윈도우 분할용)
         rpeaks_corr = t_ms * self.sfreq / 1000.0
@@ -339,14 +407,28 @@ class ECGFeatureExtractor:
         # 노이즈 구간에서 비트를 통째로 놓쳐 RMSSD 가 크게 부풀었다.
         _, filtered_ecg, rpeaks = biosppy.signals.ecg.ecg(ecg, show=False, sampling_rate=self.sfreq)[:3]
 
-        # 노이즈 위 가짜 피크 제거 -> R-peak 시각 보정 + 아티팩트 interval 제외
+        if not hrv_legacy():
+            # 새 계산이 값을 내지 못하는 구간(잡음뿐이라 쓸 박동이 남지 않는 등)은 이전 계산으로 구한다.
+            # 여기서 예외가 나가면 main.py 가 HRV 를 통째로 건너뛰고 EEG 는 phase 구분을 잃는다.
+            # 유한하지 않은 값은 서버가 받지 못한다.
+            try:
+                out = self._features(filtered_ecg, rpeaks, whole, phase)
+                if all(np.isfinite(v) for v in (out if whole else out[0]).values()):
+                    return out
+                why = '유한하지 않은 값'
+            except Exception as e:  # noqa: BLE001
+                why = f'{type(e).__name__}: {e}'
+            print(f'[{phase}] 새 계산으로 구하지 못해 이전 계산으로 구함 ({why})')
+        return self._features(filtered_ecg, rpeaks, whole, phase, legacy=True)
+
+    def _features(self, filtered_ecg, rpeaks, whole, phase, legacy=False):
+        # 노이즈 위 가짜 피크 제거 -> R-peak 시각 다듬기 -> 아티팩트 보정 + 아티팩트 interval 제외
         # (고정 400-1500ms 컷 대체: 국소 중앙값 기반이라 심박수와 무관하게
         # 놓친/가짜/이소성 비트를 잡는다)
-        rpeaks, n_noise = remove_noise_beats(filtered_ecg, rpeaks, self.sfreq)
-        t_ms, valid, n_fixed = correct_rpeak_artifacts(rpeaks, self.sfreq)
+        t_ms, valid, diff_ok = self._beats(filtered_ecg, rpeaks, phase, legacy)
         nni = np.diff(t_ms)[valid]
-        print(f'[{phase}] beats={len(rpeaks)}, noise_removed={n_noise}, fixed={n_fixed}, '
-              f'excluded={100 * (1 - valid.mean()):.2f}%')
+        # 연속 차에서 나오는 값들. None 이면 이전 방식으로 구한다(_difference_stats).
+        stats = self._difference_stats(t_ms, diff_ok, phase)
 
         if whole is False:
             params = ['sdnn', 'rmssd', 'sdsd', 'fft_ratio', 'pnn50']
@@ -361,25 +443,32 @@ class ECGFeatureExtractor:
 
             if phase == 'Baseline':
                 self.baseline_nni = nni
+                self.baseline_stats = stats
+                # 그림의 RMSSD·SDSD·pNN50 도 표와 같은 값을 쓴다(reference_values / comparison_values)
                 radar_chart(
                     nni=nni, comparison_nni=self.whole_nni[len(nni):], parameters=params, legend=True,
                     reference_label='Baseline', comparison_label='Rest',
-                    save_path=os.path.join(self.save_path, f'fig2_{phase}.png')
+                    save_path=os.path.join(self.save_path, f'fig2_{phase}.png'),
+                    reference_values=stats, comparison_values=self._rest_stats(len(nni))
                 )
                 plt.close('all')
             else:
                 radar_chart(
                     nni=nni, comparison_nni=self.baseline_nni, parameters=params, legend=True,
                     reference_label=phase, comparison_label='Baseline',
-                    save_path=os.path.join(self.save_path, f'fig2_{phase}.png')
+                    save_path=os.path.join(self.save_path, f'fig2_{phase}.png'),
+                    reference_values=stats, comparison_values=getattr(self, 'baseline_stats', None)
                 )
                 plt.close('all')
 
-        rmssd = td.rmssd(nni=nni)['rmssd']
         sdnn = td.sdnn(nni=nni)['sdnn']
-        sdsd = td.sdsd(nni=nni)['sdsd']
-        nn50 = td.nn50(nni=nni)['nn50']
-        pnn50 = td.nn50(nni=nni)['pnn50']
+        if stats is None:
+            rmssd = td.rmssd(nni=nni)['rmssd']
+            sdsd = td.sdsd(nni=nni)['sdsd']
+            nn50 = td.nn50(nni=nni)['nn50']
+            pnn50 = td.nn50(nni=nni)['pnn50']
+        else:
+            rmssd, sdsd, nn50, pnn50 = stats['rmssd'], stats['sdsd'], stats['nn50'], stats['pnn50']
         tri_index = td.triangular_index(nni=nni, show=False)['tri_index']
 
         fd_hrv, _, _ = fd.welch_psd(nni=nni, show=False, mode='dev')
