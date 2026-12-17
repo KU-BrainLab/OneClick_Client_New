@@ -6,6 +6,7 @@ from scipy.signal import butter, filtfilt
 
 from .crop import (FS, SKIP_SECONDS, EEG_COLS, cut_spans, split_spans_at,
                    trigger_rows, trigger_minutes)
+from .line_noise import strip_line_noise_rows
 
 
 def bandpass(x, lowcut=0.5, highcut=40.0, order=4):
@@ -84,6 +85,10 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
     written, even when nothing is flagged -- the caller feeds it to the EEG
     pipeline and cannot be left without a file.
 
+    The copy also has narrow line noise removed from the EEG columns (see
+    line_noise.py; ONECLICK_LINE_REMOVAL=0 turns that off). A recording without
+    such lines is written exactly as before.
+
     `max_removed_fraction` caps how much of the recording the crop may delete.
     amp_threshold is a fixed 200 uV (only grad_k self-calibrates via the MAD), so
     a session with a bad electrode or a different gain can flag ~100% of samples.
@@ -106,6 +111,8 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
     bad, amp, grad = detect_noise(arr, amp_threshold, grad_k, window)
 
     spans = find_spans(bad, margin, min_gap)
+    offset = FS * SKIP_SECONDS  # detection starts at raw row 625
+    flagged = [(start + offset, end + offset) for start, end in spans]
 
     removed_fraction = sum(end - start for start, end in spans) / len(bad) if spans else 0.0
     if removed_fraction > max_removed_fraction:
@@ -117,7 +124,6 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
 
     if not spans:
         print("\nnothing flagged; writing the file through unchanged")
-        cropped = arr
         raw_spans = []
     else:
         print(f"\n{len(spans)} noisy span(s):")
@@ -129,8 +135,7 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
         print(f"\nremoving {removed / FS:.1f} s ({100 * removed_fraction:.1f}% of the recording), "
               f"leaving {len(spans)} seam(s)")
 
-        offset = FS * SKIP_SECONDS  # detection starts at raw row 625
-        raw_spans = [(start + offset, end + offset) for start, end in spans]
+        raw_spans = list(flagged)
 
         # A trigger inside a noisy span would be deleted along with it, losing a
         # phase boundary. Split the span around it instead.
@@ -140,9 +145,30 @@ def auto_crop_csv(path, output_path=None, amp_threshold=200.0, grad_k=20.0, wind
                   f"piece(s); trigger samples inside noisy spans are kept")
         raw_spans = protected
 
-        cropped = cut_spans(arr, raw_spans) if raw_spans else arr
+    # Narrow line noise (stimulator harmonics, the fs/4 device line) has to go
+    # *before* the cut. Cropping splices the recording at every seam, and a line
+    # loses its phase there: measured on the sample recordings a file carries
+    # 8-96 seams, so removing lines afterwards leaves a burst of residue at each.
+    # What to cut was decided above on `arr`, the recording as it came, exactly as
+    # before. Deciding on the cleaned copy would move the cut (the gradient
+    # threshold is median + k * MAD of the recording itself: on
+    # 2026-12-10-1511_fixed.csv 98.8 -> 85.3 uV/sample, 87 -> 94 spans, and the
+    # last phase boundary slid from minute 57 to 56). Line removal must not move
+    # the crop or the phases. The rows about to be cut are passed on so that the
+    # bursts in them neither hide a line nor drag its estimate. When the crop gave
+    # up (over the cap) nothing is cut, but the flagged rows are still noise as far
+    # as estimating a line goes.
+    noisy = np.zeros(len(arr), dtype=bool)
+    for start, end in (raw_spans or flagged):
+        noisy[start:end] = True
+    clean = strip_line_noise_rows(arr, EEG_COLS, FS, bad=noisy)
+
+    if raw_spans:
+        cropped = cut_spans(clean, raw_spans)
         print(f"{len(arr)} -> {len(cropped)} rows "
               f"({(len(arr) - len(cropped)) / FS:.1f} s removed)")
+    else:
+        cropped = clean
 
     pd.DataFrame(cropped).to_csv(output_path, sep='\t', header=False, index=False,
                                  float_format='%.6f')
