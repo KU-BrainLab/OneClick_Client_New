@@ -6,7 +6,9 @@
   2) 고칠 수 없는 것은 지어내지 않는다: 실제로 긴 간격을 둘로 쪼개지 않는다.
   3) RMSSD·pNN50 은 실제로 검출된, 정말 이웃한 박동의 연속 차만 쓴다(제외한 간격을 건너뛰지 않는다).
   4) 고친 것이 몰려 있는 구간(잡음)은 통째로 제외한다.
-  5) RMSSD 시간 경과에서 큰 연속 차 하나가 계단을 만들지 않는다. 점의 개수와 자리는 이전과 같고 빈 값이 없다.
+  5) RMSSD 시간 경과에서 큰 연속 차 하나가 계단을 만들지 않는다. 빈 값이 없다. 화면에 보내는 곡선(rmssd_curve)은
+     녹화 처음부터 끝까지 [시각, 값] 이고, 5분 창이 다 들어가는 가운데는 이전 자리·같은 창(sliding_rmssd)이라
+     자료가 있는 창은 값도 그대로, 양 끝 2.5분은 녹화 안에 든 부분만 쓴 실제 값이다.
   6) 값의 정의는 pyhrv 와 같다. 깨끗한 박동 열은 건드리지 않는다.
   7) 이전 계산에 없던 예외를 내지 않는다(HRV 가 예외로 빠지면 main.py 에서 EEG 의 phase 구분까지 잃는다).
      비교 그림(radar)은 표와 같은 값을 쓴다. ONECLICK_HRV_LEGACY=1 이면 이전 계산 그대로다.
@@ -477,6 +479,150 @@ class CurveTest(unittest.TestCase):
         self.assertEqual(B.sliding_rmssd(t_ms[:2], valid[:1], info['diff_ok'][:0], 400 * FS, FS), [])
 
 
+class FullCurveTest(unittest.TestCase):
+    """rmssd_curve: 녹화 처음부터 끝까지의 곡선. 양 끝 2.5분은 녹화 안에 든 부분만 쓴 창."""
+
+    @staticmethod
+    def beats(t):
+        t_ms, valid, _, info = B.correct_beats(to_samples(t), FS)
+        return t_ms, valid, info['diff_ok']
+
+    def test_from_the_first_marker_to_the_end_every_10_s(self):
+        t = beat_times(n=1500, seed=6)
+        t_ms, valid, ok = self.beats(t)
+        for n in (int(t[-1] * FS / 1000) + FS, 1200 * FS, 1200 * FS + 7):
+            with self.subTest(n=n):
+                pts = B.rmssd_curve(t_ms, valid, ok, n, FS)
+                times = [p[0] for p in pts]
+                self.assertEqual(times, [10.0 * k for k in range(n // (10 * FS) + 1)])   # 0초부터, 끝까지
+                self.assertLessEqual(times[-1], n / FS)
+                self.assertTrue(all(len(p) == 2 and np.isfinite(p[1]) for p in pts))
+                json.dumps(pts, allow_nan=False)                                     # 서버가 받는 꼴
+
+    def test_the_middle_is_the_previous_curve_exactly(self):
+        # 5분 창이 다 들어가는 가운데(2.5분 ~ 끝 2.5분 전)는 이전 곡선(sliding_rmssd)의 창·값 그대로다.
+        for seed in (6, 7, 8):
+            t = beat_times(n=1500, seed=seed)
+            t_ms, valid, ok = self.beats(t)
+            n = int(t[-1] * FS / 1000) + FS
+            pts = B.rmssd_curve(t_ms, valid, ok, n, FS)
+            old = B.sliding_rmssd(t_ms, valid, ok, n, FS)
+            middle = [v for s, v in pts if 150.0 <= s <= (n - 150 * FS) / FS]
+            self.assertEqual(middle, old, seed)                                       # 비트까지 같다
+            self.assertEqual([s for s, _ in pts].index(150.0), 15)
+
+    def test_the_ends_are_measured_not_copied(self):
+        # 처음 2분 반만 호흡 변동이 크다: 맨 앞 점은 그 2분 반의 값에 가깝고(첫 5분 창의 값을 베낀 것이 아니다),
+        # 가운데로 갈수록 내려가 5분 창(2.5분)의 값으로 이어진다.
+        calm = beat_times(n=1200, rsa_ms=8.0, noise_ms=3.0, seed=31)
+        rr = np.diff(calm)
+        lively = (calm[1:] - calm[0]) < 150e3
+        rr = rr + np.where(lively, 60.0 * np.sin(np.arange(rr.size) * 1.7), 0.0)      # 박동마다 크게 흔들린다
+        t = np.r_[calm[0], calm[0] + np.cumsum(rr)]
+        t_ms, valid, ok = self.beats(t)
+        n = int(t[-1] * FS / 1000) + FS
+        pts = B.rmssd_curve(t_ms, valid, ok, n, FS)
+        v = np.array([p[1] for p in pts])
+        first_150 = rmssd_of(t[t - t[0] < 150e3])
+        self.assertLess(abs(v[0] / first_150 - 1), 0.25)
+        self.assertGreater(v[0], 1.3 * v[15])                                         # 첫 창(0~5분)의 값보다 크다
+        self.assertTrue(np.all(np.diff(v[:16]) <= 1e-9))                             # 가운데로 갈수록 내려간다
+
+    def test_the_end_is_measured_too(self):
+        # 같은 것을 끝쪽에서: 마지막 2분 반만 변동이 크다. 맨 끝 점은 그 2분 반의 값에 가깝고, 마지막 5분 창
+        # (끝 2.5분 전)의 값에서 끝으로 갈수록 올라간다(수평으로 잇지 않는다).
+        calm = beat_times(n=1200, rsa_ms=8.0, noise_ms=3.0, seed=32)
+        rr = np.diff(calm)
+        lively = (calm[-1] - calm[1:]) < 150e3
+        rr = rr + np.where(lively, 60.0 * np.sin(np.arange(rr.size) * 1.7), 0.0)
+        t = np.r_[calm[0], calm[0] + np.cumsum(rr)]
+        t_ms, valid, ok = self.beats(t)
+        n = int(t[-1] * FS / 1000) + FS
+        v = np.array([p[1] for p in B.rmssd_curve(t_ms, valid, ok, n, FS)])
+        last = len(v) - 1
+        last_150 = rmssd_of(t[t[-1] - t < 150e3])
+        self.assertLess(abs(v[-1] / last_150 - 1), 0.25)
+        self.assertGreater(v[-1], 1.3 * v[last - 15])
+        self.assertTrue(np.all(np.diff(v[last - 15:]) >= -1e-9))
+
+    def test_the_recording_ends_are_not_tapered(self):
+        # 가중치는 원래 5분 창의 끝에서 잰다: 녹화 끝에 닿은 쪽은 낮추지 않는다(녹화 밖에서 박동이 들어오고 나가지
+        # 않는다). 처음·끝 15초쯤에 심박이 한 박자 만에 바뀐 큰 연속 차가 하나씩 있으면, 맨 앞·맨 뒤 점에는 그 차가
+        # 온전한 가중치로 들어간다(창을 자른 자리부터 재면 1/7 쯤만 들어간다). 손으로 구한 값과 비교한다.
+        calm = beat_times(n=1200, rsa_ms=8.0, noise_ms=3.0, seed=34)
+        rr = np.diff(calm)
+        rel = calm[1:] - calm[0]
+        rr = rr + np.where(rel > 15e3, 100.0, 0.0) + np.where(calm[-1] - calm[1:] < 15e3, 100.0, 0.0)
+        t = np.r_[calm[0], calm[0] + np.cumsum(rr)]
+        t_ms, valid, ok = self.beats(t)
+        n = int(t[-1] * FS / 1000) + FS
+        v = np.array([p[1] for p in B.rmssd_curve(t_ms, valid, ok, n, FS)])
+        pos = (t_ms * FS / 1000.0)[1:-1][ok]
+        d2 = np.diff(np.diff(t_ms))[ok] ** 2
+        self.assertGreater(np.sqrt(d2.max()), 80.0)                                  # 전제: 큰 차가 쓰이는 차로 남았다
+        win, edge = 300 * FS, 60.0 * FS
+
+        def by_hand(centre):
+            start = centre - win // 2
+            inside = (pos >= start) & (pos < start + win)
+            near = np.minimum(pos[inside] - start, start + win - pos[inside])
+            w = np.where(near < edge, 0.5 - 0.5 * np.cos(np.pi * near / edge), 1.0)
+            return float(np.sqrt(np.sum(w * d2[inside]) / w.sum()))
+
+        last_centre = (n // (10 * FS)) * 10 * FS
+        self.assertAlmostEqual(v[0], by_hand(0), places=9)
+        self.assertAlmostEqual(v[-1], by_hand(last_centre), places=9)
+        self.assertGreater(v[0], 1.3 * v[15])                                         # 큰 차가 온전히 들어간 첫 점
+        self.assertGreater(v[-1], 1.3 * v[len(v) - 16])
+
+    def test_end_windows_without_enough_data_take_the_nearest_value(self):
+        # 처음 140초는 쓸 연속 차가 없다(전극이 붙기 전 같은 잡음): 그 구간에 걸린 끝 창은 연속 차가 MIN_DIFFS 보다
+        # 적으니 몇 개만으로 값을 지어내지 않고, 자료가 넉넉한 가장 가까운 창의 값을 쓴다.
+        t = beat_times(n=1500, seed=14)
+        t_ms, valid, ok = self.beats(t)
+        ok = ok.copy()
+        ok[t_ms[1:-1] < 140e3] = False
+        n = int(t[-1] * FS / 1000) + FS
+        v = [p[1] for p in B.rmssd_curve(t_ms, valid, ok, n, FS)]
+        pos = (t_ms * FS / 1000.0)[1:-1][ok]
+        counts = [int(np.sum(pos < (c + 150) * FS)) for c in (0, 10, 20)]           # 가운데 0·10·20초 창의 연속 차 수
+        self.assertTrue(counts[0] < B.MIN_DIFFS and counts[1] < B.MIN_DIFFS <= counts[2], counts)   # 전제
+        self.assertEqual(v[0], v[2])
+        self.assertEqual(v[1], v[2])
+
+    def test_no_step_where_the_ends_meet_the_middle(self):
+        t = beat_times(n=1500, seed=11)
+        t_ms, valid, ok = self.beats(t)
+        n = int(t[-1] * FS / 1000) + FS
+        v = np.array([p[1] for p in B.rmssd_curve(t_ms, valid, ok, n, FS)])
+        old = B.sliding_rmssd(t_ms, valid, ok, n, FS)
+        last = len(v) - 1
+        # 가운데 창은 점 15 ~ 점 last-15: 이전 곡선의 첫 점·마지막 점과 같은 자리, 같은 값
+        self.assertEqual((v[15], v[last - 15]), (old[0], old[-1]))
+        self.assertEqual(last - 15 - 15 + 1, len(old))
+        steps = np.abs(np.diff(v))
+        middle = steps[15:last - 15]                                                  # 가운데 창끼리의 10초 변화
+        for k in (14, last - 15):                                                     # 끝 창 <-> 가운데 창
+            with self.subTest(at=k):
+                self.assertLessEqual(steps[k], middle.max())
+
+    def test_short_or_empty_recordings_give_an_empty_curve(self):
+        t = beat_times(n=600, seed=9)
+        t_ms, valid, ok = self.beats(t)
+        self.assertEqual(B.rmssd_curve(t_ms, valid, ok, 299 * FS, FS), [])               # 5분이 안 되는 녹화(이전과 같다)
+        self.assertEqual(len(B.rmssd_curve(t_ms, valid, ok, 300 * FS, FS)), 31)           # 딱 5분: 0 ~ 300초
+        self.assertEqual(B.rmssd_curve(t_ms, np.zeros_like(valid), np.zeros_like(ok), 400 * FS, FS), [])
+
+    def test_windows_without_enough_data_take_the_nearest_value(self):
+        t = beat_times(n=1500, seed=8)
+        t = np.r_[t[:500], t[500:] + 400e3]                                            # 가운데 400초가 통째로 비었다
+        t_ms, valid, ok = self.beats(t)
+        n = int(t[-1] * FS / 1000) + FS
+        pts = B.rmssd_curve(t_ms, valid, ok, n, FS)
+        self.assertTrue(all(np.isfinite(p[1]) for p in pts))
+        self.assertEqual(len(pts), n // (10 * FS) + 1)
+
+
 class ExtractorTest(unittest.TestCase):
     """ECGFeatureExtractor 가 beats.py 를 제대로 쓰는가 - 만든 ECG 로(6분 남짓, HRV 가 낮은 사람)."""
 
@@ -513,9 +659,17 @@ class ExtractorTest(unittest.TestCase):
         self.assertFalse(off_grid(nni_old).any())                                 # 이전: 모두 8 ms 의 배수
         self.assertGreater(off_grid(nni_new).mean(), 0.9)                         # 새 계산: 격자가 아니다
         self.assertTrue(np.allclose(np.asarray(nni_new) * 10, np.round(np.asarray(nni_new) * 10)))   # 0.1 ms 까지
-        self.assertEqual(len(rm_new), len(rm_old))                                # 곡선의 점은 같은 자리, 같은 개수
-        self.assertEqual(len(rm_new), (len(self.sig) - 300 * FS) // (10 * FS) + 1)
-        self.assertLess(abs(np.median(rm_new) / self.true_rmssd - 1), 0.06)
+        # 이전 곡선: 값만, 5분 창이 다 들어가는 자리만(첫 점 = 2.5분). 새 곡선: [시각, 값], 0초부터 끝까지 -
+        # 양 끝 2.5분(15점씩)이 더 있다.
+        self.assertTrue(all(isinstance(v, float) for v in rm_old))
+        self.assertEqual(len(rm_old), (len(self.sig) - 300 * FS) // (10 * FS) + 1)
+        self.assertEqual(len(rm_new), len(self.sig) // (10 * FS) + 1)
+        self.assertEqual(len(rm_new), len(rm_old) + 30)
+        self.assertEqual([p[0] for p in rm_new[:3]], [0.0, 10.0, 20.0])
+        values = np.array([p[1] for p in rm_new])
+        self.assertLess(abs(np.median(values) / self.true_rmssd - 1), 0.06)
+        self.assertLess(abs(np.median(values[:15]) / self.true_rmssd - 1), 0.15)   # 양 끝도 실제 값
+        self.assertLess(abs(np.median(values[-15:]) / self.true_rmssd - 1), 0.15)
         self.assertGreater(np.median(rm_old) / self.true_rmssd, 1.05)             # 격자 잡음만큼 부풀어 있었다
         json.dumps({'nni': nni_new, 'rmssd': rm_new}, allow_nan=False)            # 서버가 받는 꼴(빈 값 없음)
 

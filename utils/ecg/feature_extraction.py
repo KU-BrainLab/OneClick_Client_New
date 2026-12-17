@@ -22,7 +22,7 @@ from matplotlib.scale import FuncScale
 ######################## Custom Import ########################
 from .charts.radar_chart import radar_chart, MIN_COMPARE_NNI
 from .charts.heart_rate_heatplot import heart_rate_heatplot
-from .beats import (correct_beats, difference_stats, refine_rpeaks, sliding_rmssd,
+from .beats import (correct_beats, difference_stats, refine_rpeaks, rmssd_curve,
                     legacy as hrv_legacy)
 ###############################################################
 
@@ -336,8 +336,10 @@ class ECGFeatureExtractor:
             # 나가면 main.py 가 HRV 를 통째로 건너뛰고 EEG 는 phase 구분을 잃는다. 빈 NNI 는 화면이 그리지 못한다.
             try:
                 t_ms, valid, diff_ok = self._beats(filtered_ecg, rpeaks, 'whole')
-                # RMSSD 시간 경과: 실제로 이웃한 박동의 연속 차만, 창 양 끝을 완만하게(beats.sliding_rmssd)
-                rmssd = sliding_rmssd(t_ms, valid, diff_ok, len(self.ecg), self.sfreq)
+                # RMSSD 시간 경과: 실제로 이웃한 박동의 연속 차만, 창 양 끝을 완만하게, 녹화 처음부터 끝까지
+                # [시각(초), 값] 으로(beats.rmssd_curve; 양 끝 2.5분은 녹화 안에 든 부분만 쓴 창). 이전 계산은
+                # 아래처럼 값만 있는 목록(첫 점 = 2.5분)이고, 화면은 둘을 구분해 그린다.
+                rmssd = rmssd_curve(t_ms, valid, diff_ok, len(self.ecg), self.sfreq)
                 if valid.sum() >= 2:
                     self.whole_beats = (t_ms, valid, diff_ok)
                     # NNI 는 0.1 ms 까지만 보낸다(표본 사이까지 다듬은 값이라 자릿수가 길다)

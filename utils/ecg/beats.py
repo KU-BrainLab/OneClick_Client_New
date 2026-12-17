@@ -24,6 +24,8 @@
     3) difference_stats   RMSSD·SDSD·pNN50 은 '실제로 검출된, 정말 이웃한 세 박동'의 연속 차만으로 구한다.
     4) sliding_rmssd      같은 5분 창·10초 간격이되 창의 양 끝 60초를 완만하게(코사인) 낮춘다. 큰 차가
                           60초에 걸쳐 들어오고 나간다. phase 별 숫자에는 쓰지 않는다(곡선 전용).
+       rmssd_curve        화면에 보내는 곡선: 같은 창을 녹화 처음부터 끝까지(가운데 0초 ~ 끝) 놓고, 양 끝
+                          2.5분은 녹화 안에 든 부분만 쓴다. 점마다 [시각(초), 값] 으로 보낸다.
 
 숫자가 달라진다
     phase 별 RMSSD 는 대체로 조금 내려간다(17개 녹화 79개 phase 중앙값 -3%; 격자 잡음이 빠지는
@@ -42,7 +44,8 @@
       늘어난 곳과, 놓친 박동이 45박동 넘게(구간의 양 끝에서는 22박동 넘게) 이어지는 곳은 걸러내지 못한다.
     * 새 계산이 값을 내지 못하는 구간(잡음뿐이라 쓸 박동이 남지 않는 등)은 이전 계산으로 구한다
       (feature_extraction.py). 그런 구간의 숫자는 전과 같이 믿을 수 없다.
-    * 곡선의 맨 앞·맨 뒤 60초는 어느 창에서도 온전한 가중치를 받지 못한다(창 양 끝을 낮추기 때문).
+    * 곡선 양 끝 2.5분의 점은 녹화 안에 든 부분만 쓴 짧은 창(맨 처음·맨 끝은 2.5분)이라 가운데 점보다
+      흔들림이 크다.
 """
 import os
 
@@ -304,39 +307,70 @@ def difference_stats(diffs):
             'nn50': nn50, 'pnn50': float(nn50 / d.size * 100.0)}
 
 
-def sliding_rmssd(t_ms, valid, diff_ok, n_samples, sfreq):
-    """RMSSD 시간 경과. 창의 자리는 지금까지와 같다(0초부터 10초 간격, 녹화 안에 다 들어가는 5분 창까지).
+def _curve_values(t_ms, diff_ok, sfreq, starts, win, edge):
+    """창마다(시작 표본 starts, 길이 win) 쓸 수 있는 연속 차의 가중 RMSSD -> 배열, 또는 None(값이 하나도 없음).
 
-    쓸 수 있는 연속 차만, 각각 가운데 박동의 시각에 놓고 센다. 창의 양 끝 TAPER_S 는 코사인으로 완만하게
-    낮춘 가중치를 준다: 가운데 3분은 그대로 1, 끝으로 갈수록 0. 네모난 창에서는 큰 연속 차 하나가 들어오는
-    10초에 곡선이 뛰고 5분 뒤에 도로 떨어진다(계단). 가중치를 주면 60초에 걸쳐 들어오고 나간다.
+    연속 차는 각각 가운데 박동의 시각에 놓고 센다. 가중치는 창의 양 끝에서 잰다: 끝에서 edge 안은 코사인으로
+    완만하게 낮추고(끝에서 0) 나머지는 1. 창이 녹화 밖으로 나가도(시작이 0 보다 작거나 끝이 녹화 끝을 넘어도)
+    된다 - 연속 차는 녹화 안에만 있으니 녹화 밖 부분은 저절로 빠지고, 가중치는 원래 창의 끝에서 잰다.
     쓸 수 있는 연속 차가 MIN_DIFFS 보다 적은 창은 가까운 창의 값으로 메운다(값이 빈 점은 서버가 받지 못한다).
-    그런 창뿐이면 빈 목록을 돌려준다 - 5분이 안 되는 녹화와 같다. 예외는 내지 않는다.
     """
     t = np.asarray(t_ms, dtype=float)
     d, ok = np.diff(np.diff(t)), np.asarray(diff_ok, dtype=bool)
     pos = (t * sfreq / 1000.0)[1:-1][ok]            # 연속 차마다 가운데 박동의 위치(표본)
     d2 = d[ok] ** 2
-    win, step, edge = int(sfreq * WIN_S), int(sfreq * STEP_S), float(sfreq * TAPER_S)
-    out = []
-    start = 0
-    while start + win <= n_samples:
+    out = np.full(len(starts), np.nan)
+    for k, start in enumerate(starts):
         a, b = np.searchsorted(pos, start, side='left'), np.searchsorted(pos, start + win, side='left')
-        value = np.nan
         if b - a >= MIN_DIFFS:
             x = pos[a:b] - start
             near = np.minimum(x, win - x)
             w = np.where(near < edge, 0.5 - 0.5 * np.cos(np.pi * near / edge), 1.0)
             if w.sum() > 0:
-                value = float(np.sqrt(np.sum(w * d2[a:b]) / w.sum()))
-        out.append(value)
-        start += step
-    out = np.asarray(out, dtype=float)
+                out[k] = float(np.sqrt(np.sum(w * d2[a:b]) / w.sum()))
     known = np.isfinite(out)
     if not known.any():
-        return []
+        return None
     if not known.all():
         idx = np.arange(out.size)
         nearest = idx[known][np.argmin(np.abs(idx[:, None] - idx[known][None, :]), axis=1)]
         out = out[nearest]
-    return out.tolist()
+    return out
+
+
+def sliding_rmssd(t_ms, valid, diff_ok, n_samples, sfreq):
+    """RMSSD 시간 경과, 녹화 안에 다 들어가는 5분 창만(0초부터 10초 간격). 값만 돌려준다.
+
+    창의 양 끝 TAPER_S 는 코사인으로 완만하게 낮춘 가중치를 준다: 가운데 3분은 그대로 1, 끝으로 갈수록 0.
+    네모난 창에서는 큰 연속 차 하나가 들어오는 10초에 곡선이 뛰고 5분 뒤에 도로 떨어진다(계단). 가중치를
+    주면 60초에 걸쳐 들어오고 나간다. 쓸 수 있는 연속 차가 모자란 창은 가까운 창의 값으로 메우고, 그런
+    창뿐이면 빈 목록을 돌려준다 - 5분이 안 되는 녹화와 같다. 예외는 내지 않는다.
+    화면에 보내는 곡선은 녹화 처음부터 끝까지인 rmssd_curve 다(가운데는 이 함수와 같은 창이라 자료가 있는 창은
+    같은 값이다. 자료가 모자라 메우는 창은 더 가까운 끝 창의 값으로 메울 수 있다).
+    """
+    win, step, edge = int(sfreq * WIN_S), int(sfreq * STEP_S), float(sfreq * TAPER_S)
+    out = _curve_values(t_ms, diff_ok, sfreq, range(0, n_samples - win + 1, step), win, edge)
+    return [] if out is None else out.tolist()
+
+
+def rmssd_curve(t_ms, valid, diff_ok, n_samples, sfreq):
+    """RMSSD 시간 경과를 녹화 처음부터 끝까지 -> [[창 가운데 시각(초), RMSSD(ms)], ...]. 0초 = 첫 마커.
+
+    가운데 시각은 0초부터 10초 간격, 녹화 끝까지. 창은 그 시각을 가운데로 둔 5분이되 녹화 밖은 잘라 낸다:
+    5분 창이 다 들어가는 곳(2.5분 ~ 끝 2.5분 전)은 sliding_rmssd 와 같은 창이고(자료가 있는 창은 같은 값,
+    모자라 메우는 창은 더 가까운 끝 창에서 메울 수 있다), 양 끝 2.5분은 녹화 안에 든 부분만 쓴다(맨 처음·
+    맨 끝 점은 2.5분 자료). 가중치는 원래 5분 창의 끝에서 재므로, 녹화 끝에 닿은 쪽은 낮추지 않고(녹화 밖에서
+    박동이 들어오고 나가는 일이 없다) 가운데 창으로 넘어가는 곳에서도 값이 끊기지 않는다. 끝 창도 쓸 연속
+    차가 MIN_DIFFS 보다 적으면 가까운 창의 값으로 메운다. 5분이 안 되는 녹화, 쓸 수 있는 연속 차가 없는
+    녹화는 빈 목록(지금까지와 같다).
+    시각을 점마다 붙여 보내므로 화면은 값만 있는 옛 목록(첫 점 = 2.5분)과 구분할 수 있다.
+    """
+    win, step, edge = int(sfreq * WIN_S), int(sfreq * STEP_S), float(sfreq * TAPER_S)
+    if n_samples < win:
+        return []
+    half = win // 2                              # 2.5분 = 10초 간격의 15칸: 가운데 창이 sliding_rmssd 의 창과 겹친다
+    centers = range(0, n_samples + 1, step)
+    out = _curve_values(t_ms, diff_ok, sfreq, [c - half for c in centers], win, edge)
+    if out is None:
+        return []
+    return [[round(c / sfreq, 3), float(v)] for c, v in zip(centers, out)]
