@@ -285,17 +285,63 @@ class CorrectTest(unittest.TestCase):
         # 숨이 유난히 깊었던 한 번(마루에서 간격 1.46초)의 박동 하나가 60 ms 어긋나 있다. 그 간격은 둘로 쪼개져도
         # (틀린 수리다) 표시가 남아 연속 차에서 빠질 뿐인데, 그 옆의 멀쩡한 긴 간격들까지 '끼워 넣은 박동 옆이라
         # 매끄럽지 않다'고 보면 줄줄이 옮기고 끼워 넣다가 구간 전체를 버리게 된다. 이웃은 실제 박동의 간격으로 본다.
-        rr = self.breathing(200.0, noise_ms=0.0)
-        peak = 200 + int(np.argmax(rr[200:209]))
-        rr[peak - 2:peak + 3] = 1000.0 + 460.0 * np.sin(2 * np.pi * np.arange(peak - 2, peak + 3) / 9.0)
-        rr[peak] += 60.0
-        rr[peak + 1] -= 60.0
+        # 호흡이 더 깊거나(250·280 ms), 그 한 번이 더 깊거나(520·600 ms), 숨이 더 빠르고 더 어긋나도 같다(쪼갠 조각이
+        # 국소 중앙값을 끌어내려 그 쪼갬이 '정수배'로 보이게 되는 경우 - 고치는 동안에는 끼운 박동을 실제로 치지 않는다).
+        cases = ((200.0, 460.0, 9.0, 60.0), (250.0, 460.0, 9.0, 60.0), (280.0, 460.0, 9.0, 60.0), (200.0, 520.0, 9.0, 60.0),
+                 (200.0, 600.0, 9.0, 60.0), (200.0, 460.0, 8.0, 100.0), (250.0, 500.0, 9.0, 60.0))
+        for base, deep, bpb, delta in cases:
+            with self.subTest(base=base, deep=deep, bpb=bpb, delta=delta):
+                rr = self.breathing(base, beats_per_breath=bpb, noise_ms=0.0)
+                peak = 200 + int(np.argmax(rr[200:209]))
+                rr[peak - 2:peak + 3] = 1000.0 + deep * np.sin(2 * np.pi * np.arange(peak - 2, peak + 3) / bpb)
+                rr[peak] += delta
+                rr[peak + 1] -= delta
+                t = np.r_[1000.0, 1000.0 + np.cumsum(rr)]
+                t_ms, valid, n_fixed, info = B.correct_beats(to_samples(t), FS)
+                self.assertLessEqual(n_fixed, 1)
+                self.assertEqual(info['n_moved'], 0)
+                self.assertEqual(info['n_run_excluded'], 0)
+                self.assertGreater(info['diff_ok'].mean(), 0.98)
+
+    def test_an_odd_interval_next_to_a_filled_missed_beat_is_not_taken_as_smooth(self):
+        # 실측 세션 하나, 첫 마커 뒤 21.2분: 작은(이소성으로 보이는) 박동을 검출이 놓쳐 1430 ms(700 + 730)가 된 간격 바로 뒤에,
+        # 박동을 하나 더 놓쳐 1810 ms(905 + 905)인 간격이 있었다. 두 배짜리에는 박동을 제대로 끼웠는데, 이웃을 볼
+        # 때 그 박동을 없는 셈 치니 1430 의 이웃이 910·1810(평균 1360)으로 보여 '매끄럽다'고 정상으로 남았고,
+        # +520 ms 연속 차가 RMSSD 를 5분 동안 올렸다. 넓은 기준(91박동)으로도 두 배인 경우, 그 자리만 박동이 빨라
+        # 넓은 기준으로는 1.77배(국소 중앙값으로는 두 배 - 실측 세션이 이랬다)인 경우, 국소 중앙값의 1.84배로 채운
+        # 경우(흩어짐이 조금 커서 끼울 수 있다; 이전 규칙이면 셋 다 1430 이 정상으로 남는다).
+        cases = (('넓은 기준으로도 두 배', 930.0, 15.0, 1810.0, 43),
+                 ('넓은 기준으로는 1.77배', 1040.0, 15.0, 1810.0, 43),
+                 ('1.84배로 채움', 930.0, 25.0, 1.84 * 930.0, 44))
+        for label, base_ms, rsa_ms, long_ms, seed in cases:
+            with self.subTest(label):
+                t = beat_times(n=700, mean_ms=base_ms, rsa_ms=rsa_ms, noise_ms=5.0, seed=seed)
+                rr = np.diff(t).copy()
+                k = 350
+                rr[k - 6:k + 8] *= 930.0 / base_ms                       # 그 자리는 930 ms 안팎(국소 중앙값)
+                rr[k], rr[k + 1] = 1430.0, long_ms
+                t2 = np.r_[t[0], t[0] + np.cumsum(rr)]
+                t_ms, valid, _, info = B.correct_beats(to_samples(t2), FS)
+                j = int(np.argmin(np.abs(t_ms - t2[k])))
+                self.assertAlmostEqual(np.diff(t_ms)[j], 1430.0, delta=1.0)   # 전제: 그 간격은 고치지 못한 채 남았다
+                self.assertTrue(info['synthetic'][j + 2])                     # 전제: 긴 간격에는 박동을 끼웠다
+                self.assertFalse(valid[j])                                    # 1430 은 정상 간격이 아니다
+                d = np.diff(np.diff(t_ms))[info['diff_ok']]
+                self.assertLess(np.abs(d).max(), 300.0)                       # 큰 연속 차가 RMSSD 에 들어가지 않는다
+
+    def test_an_extra_detection_in_deep_breathing_does_not_set_off_insertions(self):
+        # 깊은 호흡(평균 800 ms, +-250 ms, 숨 한 번 7박동)에서 T 파를 한 번 더 잡아 간격 하나가 0.35 : 0.65 로 쪼개졌다.
+        # 위의 '채운 박동은 실제로 친다' 규칙을 고치는 동안에도 쓰면, 쪼갠 조각이 국소 중앙값을 끌어내려 옆의 긴
+        # 간격이 줄줄이 쪼개지고 구간이 통째로 빠졌다(끼움 3, 제외 10). 그 규칙은 마지막 판정에서만 쓴다.
+        rng = np.random.default_rng([800, 250, 7, 30, 1, 7])
+        phase = rng.uniform(0, 2 * np.pi)
+        k = np.arange(400)
+        rr = list(800.0 + 250.0 * np.sin(2 * np.pi * k / 7.0 + phase) + rng.normal(0, 3.0, 400))
+        rr[132:133] = [0.35 * rr[132], 0.65 * rr[132]]
         t = np.r_[1000.0, 1000.0 + np.cumsum(rr)]
         t_ms, valid, n_fixed, info = B.correct_beats(to_samples(t), FS)
-        self.assertLessEqual(n_fixed, 1)
-        self.assertEqual(info['n_moved'], 0)
+        self.assertLessEqual(info['n_inserted'], 1)
         self.assertEqual(info['n_run_excluded'], 0)
-        self.assertGreater(info['diff_ok'].mean(), 0.98)
 
     def test_a_very_early_real_beat_is_not_merged_into_an_invented_interval(self):
         # 850 -> [350, 700] -> 850: 아주 이른 박동. 합치면 1050 ms(국소 중앙값 +200)짜리 없는 간격이 생기는데,

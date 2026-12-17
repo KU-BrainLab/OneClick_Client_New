@@ -99,7 +99,7 @@ def refine_rpeaks(signal, rpeaks):
     return p + np.clip(shift, -0.5, 0.5)
 
 
-def _local(rr, inserted=None, noisy=None):
+def _local(rr, inserted=None, noisy=None, final=False):
     """간격마다: 국소 중앙값, 거기서 벗어난 정도, 고친 결과가 들어야 하는 폭, 박동을 놓친 간격인지, 아티팩트인지.
 
     아티팩트 = 국소 중앙값에서 DEV_MS 넘게 벗어났고 앞뒤 간격과 매끄럽게 이어지지도 않는 간격, 또는 박동을
@@ -109,6 +109,14 @@ def _local(rr, inserted=None, noisy=None):
     평균에서 SMOOTH_MS 안에 있다(진폭 300 ms, 숨 한 번 8박동이면 90 ms). 놓치거나 더 잡은 박동은 그렇지 않다.
     앞뒤 간격은 실제로 검출된 박동 사이의 것을 쓴다(inserted: 끼워 넣은 박동 - 없는 셈 친다. 그러지 않으면
     한 번 끼워 넣은 것이 옆의 멀쩡한 긴 간격을 '매끄럽지 않게' 만들어 줄줄이 끼워 넣게 된다).
+    final=True(고치기를 다 마친 뒤 정상 간격을 가를 때만)에는 놓친 박동을 제대로 채운 것이 분명한 박동을 실제
+    박동으로 친다: 그 박동을 품은 실제 간격이 국소 중앙값의 정수배(조각 수)에서 MULTIPLE_TOL 안이고, 쪼갠 조각이
+    바로 옆 실제 간격(의 조각)과 SMOOTH_MS 안일 때. 그것까지 없는 셈 치면 그 옆의 이상한 간격이 '두 배짜리
+    이웃'과 비교되어 매끄러워 보인다(실측 세션 하나, 첫 마커 뒤 21.2분: 작은 박동을 놓친 1430 ms 간격이 이웃
+    910 과 1810(국소 중앙값 937 의 1.93배, 박동 하나를 끼운 간격)의 평균 1360 에 가까워 정상으로 남았고,
+    +520 ms 연속 차가 RMSSD 를 5분 동안 올렸다). 고치는 동안(final=False)에는 쓰지 않는다: 쪼갠 조각이 국소
+    중앙값을 끌어내려 깊은 호흡의 긴 간격을 잘못 쪼갠 것까지 '정수배'로 보이게 하고, 그러면 옆의 긴 간격이
+    줄줄이 쪼개진다. 마지막 판정에서만 쓰면 이 규칙 때문에 끼워 넣는 일은 생기지 않는다.
 
     국소 중앙값(11박동)만 쓰면 박동을 연달아 놓친 곳에서 속는다: 두 배짜리 간격이 여섯 개 넘게 이어지면
     중앙값 자체가 두 배가 되어 그 간격들이 정상으로 보인다(잡음으로 시작하는 phase 의 첫 15초에서 있던 일).
@@ -135,7 +143,22 @@ def _local(rr, inserted=None, noisy=None):
     # (양 끝: 'nearest' 로 끝 값을 되풀이하면 흩어짐이 끝 간격 하나에 좌우된다 - 거울처럼 접어 실제 이웃을 쓴다)
     scale = 1.4826 * median_filter(np.abs(ref - med), size=SCALE_WINDOW, mode='reflect')
     if inserted is not None and inserted.any():
-        owner = np.cumsum(~inserted)[:-1] - 1            # 간격마다: 실제 박동 사이의 몇 번째 간격에 속하는가
+        # 끼운 박동 j 는 간격 j-1 과 j 사이에 있다(둘은 같은 실제 간격의 조각). final 이면, 그 실제 간격이 조각 수
+        # x 국소 중앙값에 가깝고(+-MULTIPLE_TOL) 조각이 바로 옆 실제 간격의 조각과 SMOOTH_MS 안일 때 그 박동은
+        # 실제 박동으로 친다 - 없는 셈 치는 것은 나머지뿐이다.
+        group = np.cumsum(~inserted)[:-1] - 1
+        parts = np.bincount(group)
+        total = np.bincount(group, weights=rr)
+        whole = total / np.maximum(np.bincount(group, weights=med) / parts, 1.0)
+        piece = total / parts
+        near = np.zeros(len(parts), dtype=bool)
+        near[1:] |= np.abs(piece[1:] - piece[:-1]) <= SMOOTH_MS
+        near[:-1] |= np.abs(piece[:-1] - piece[1:]) <= SMOOTH_MS
+        filled = (np.abs(whole - parts) <= MULTIPLE_TOL) & near & final
+        ignore = inserted.copy()
+        j = np.where(inserted[1:-1])[0] + 1
+        ignore[j] = ~filled[group[j - 1]]
+        owner = np.cumsum(~ignore)[:-1] - 1            # 간격마다: 실제 박동 사이의 몇 번째 간격에 속하는가
         real = np.bincount(owner, weights=rr)
     else:
         owner, real = None, rr
@@ -269,7 +292,7 @@ def correct_beats(rpeaks, sfreq, removed=None):
         n_fixed += 1
 
     rr = np.diff(t)
-    med, dev, _tol, gross, bad = _local(rr, ins, noisy(t))
+    med, dev, _tol, gross, bad = _local(rr, ins, noisy(t), final=True)
     valid = ~bad & (rr >= NNI_MIN) & (rr <= NNI_MAX)
 
     # 몰려 있는 곳. 사건 하나 = 제외된 간격 하나(그 간격), 또는 끼워 넣거나 옮긴 박동 하나(그 박동에 닿은 두 간격).
