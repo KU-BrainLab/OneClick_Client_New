@@ -19,11 +19,14 @@ import shutil
 import subprocess
 import sys
 
+from utils.console_output import tolerate_unencodable_output
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = 'OneClickRemote'
 
 
 def main():
+    tolerate_unencodable_output()
     try:
         import PyInstaller                                    # noqa: F401
     except ImportError:

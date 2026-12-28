@@ -46,6 +46,7 @@ from queue import Queue
 from urllib.parse import urlparse, parse_qs
 
 from utils.ai_report import QUESTIONNAIRE_SCALES
+from utils.console_output import tolerate_unencodable_output
 
 CLIENT_DIR = os.environ.get(
     'ONECLICK_CLIENT_DIR', os.path.dirname(os.path.abspath(__file__)))
@@ -189,7 +190,11 @@ def _run_job(job_id):
                     break
                 fout.write(chunk)
 
-        env = dict(os.environ, PYTHONUNBUFFERED='1')     # -u 와 같은 뜻, 하위 프로세스까지
+        env = dict(os.environ,
+                   PYTHONUNBUFFERED='1',     # -u 와 같은 뜻, 하위 프로세스까지
+                   # run.log 를 읽는 쪽(do_GET, 제출 PC 의 LogFollower)은 UTF-8 로 읽는다.
+                   # 정해 주지 않으면 한국어 윈도에서는 cp949 로 쓴다.
+                   PYTHONIOENCODING='utf-8:backslashreplace')
         with open(log_path, 'ab') as logf:
             proc = subprocess.Popen(
                 _build_argv(job_id, params),
@@ -398,6 +403,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    tolerate_unencodable_output()      # 접수한 피험자 이름에 cp949 에 없는 글자가 있을 수 있다
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8500)
     args = ap.parse_args()

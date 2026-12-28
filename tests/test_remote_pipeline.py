@@ -10,6 +10,7 @@
   - 압축 없이 보낸 옛 클라이언트도 그대로 받는다
   - 압축을 푼 크기가 상한을 넘는 본문(압축 폭탄)은 413 으로 거절하고 작업 폴더를 남기지 않는다
   - 상태 기록이 실패해도 워커 스레드가 살아 다음 작업을 돌린다
+  - 서버의 기본 출력 인코딩이 cp949 여도 run.log 는 UTF-8 로 남고 긴 줄표에서 죽지 않는다
 
     python -m unittest tests.test_remote_pipeline -v
 """
@@ -46,6 +47,9 @@ if mode == 'big':
     for i in range(500, 550):
         print('line %04d ' % i + 'x' * 30)
     print('[RESULT] exp_pk=43')
+elif mode == 'dash':
+    print('[PSD Quantification \u2014 diff1] 한글 로그')
+    print('[RESULT] exp_pk=44')
 else:
     print("step 1 (args: %d)" % len(sys.argv))
     time.sleep(4)            # 이 사이에 제출 PC 가 'step 1' 을 봐야 한다
@@ -300,6 +304,17 @@ class RemotePipelineTests(unittest.TestCase):
         self.assertFalse(state['fail'])
         st2 = self.wait_done(self.post_small())                # 워커가 살아 다음 작업을 돌린다
         self.assertEqual(st2['status'], 'done', st2)
+
+    def test_run_log_is_utf8_when_default_output_is_cp949(self):
+        # 한국어 윈도 서버 흉내: 하위 프로세스가 물려받는 기본 출력 인코딩이 cp949
+        with mock.patch.dict(os.environ, PYTHONIOENCODING='cp949', ONECLICK_STUB_MODE='dash'):
+            job = self.post_small()
+            st = self.wait_done(job)
+        self.assertEqual(st['status'], 'done', st)
+        self.assertEqual(st['exp_pk'], 44)
+        self.assertIn('[PSD Quantification \u2014 diff1] 한글 로그', st['log_tail'])
+        with open(os.path.join(self.jobs_dir, str(job), 'run.log'), 'rb') as f:
+            f.read().decode('utf-8')                          # 깨진 바이트가 없어야 한다
 
     def test_gzip_temp_is_removed_on_failure(self):
         import remote_gui as g

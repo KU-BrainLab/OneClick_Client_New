@@ -29,6 +29,7 @@ import time
 import requests
 
 from utils.ai_report import QUESTIONNAIRE_SCALES, api_base, tls_verify
+from utils.console_output import tolerate_unencodable_output
 
 DEFAULT_SERVER = os.environ.get('ONECLICK_ANALYSIS_SERVER', '127.0.0.1:8500')
 
@@ -234,6 +235,7 @@ def poll(server, job_id):
 
 
 def main():
+    tolerate_unencodable_output()
     args = get_args()
     if not os.path.exists(args.FILE):
         raise SystemExit('파일이 없습니다: %s' % args.FILE)

@@ -18,6 +18,7 @@ import pickle
 from utils.ai_report import (request_ai_report, build_questionnaire, QUESTIONNAIRE_SCALES,
                              extract_pk, api_base, tls_verify)
 from utils.phase_defs import DIFF_KEYS
+from utils.console_output import tolerate_unencodable_output
 
 def get_args():
     
@@ -194,6 +195,7 @@ def analyze_eeg_with_crop(data_path, file, trigger, crop=True,
 
 
 if __name__ == '__main__':
+    tolerate_unencodable_output()
     args = get_args()
 
     file = args.FILE_NAME
