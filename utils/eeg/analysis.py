@@ -7,7 +7,6 @@ import networkx as nx
 # from mne.viz import circular_layout
 from scipy.signal import welch
 import pandas as pd
-from mne.preprocessing import ICA
 
 ######################## Custom Import ########################
 from .eeg_analysis.faa import get_frontal_alpha_asymmetry 
@@ -23,6 +22,9 @@ from .eeg_analysis.brain_delta_power_topo import get_brain_delta_power_topo
 from .eeg_analysis.brain_delta_fc import get_brain_delta_connectivity
 from .eeg_analysis.phase_amplitude_coupling import get_phase_amplitude_coupling
 from .eeg_analysis.sleep_spindle_coupling import get_spindle_coupling_per_phase
+from .eeg_analysis.timing_offset import correct_timing_offset_raw
+from .eeg_analysis.average_reference import average_reference
+from .eeg_analysis.regional_fc import get_regional_fc
 ###############################################################
 
 mpl.rcParams['figure.constrained_layout.use'] = True
@@ -44,21 +46,25 @@ def main_analysis(path, trigger, sleep_model=DEFAULT_SLEEP_MODEL):
     data_.drop_channels(['O1', 'O2'])
     filter_data = data_.copy().filter(l_freq=0.5, h_freq=60.)
 
+    # 오른쪽 전극(장치 채널 9번부터, Daisy 보드)은 같은 행의 왼쪽 전극보다 4 ms 전의 값이다. 그대로 두면
+    # 좌우에 함께 실린 신호가 wPLI 를 가짜로 올린다. ch_list 는 장치 채널 1번부터의 순서다.
+    correct_timing_offset_raw(filter_data, [ch for ch in ch_list[8:] if ch in filter_data.ch_names])
+
     montage = mne.channels.make_standard_montage('standard_1020')
     filter_data.set_montage(montage)
 
-    # independent component analysis (artifact remove)
-    ica = ICA(n_components=15 - 2, max_iter='auto', random_state=7)
-    ica.fit(filter_data)
-
-    muscle_idx_auto, scores = ica.find_bads_muscle(filter_data)
-    ica.apply(filter_data, exclude=muscle_idx_auto)
+    # ICA 로 잡음을 지우지 않는다. 전극 13개로는 뇌파와 잡음이 한 성분에 섞이고, MNE 의 근전도 판정
+    # (find_bads_muscle)은 전극이 이만큼 적으면 스펙트럼 기울기 하나로 정해져서 실제 뇌파까지 지웠다.
 
     # resampling (125 Hz -> 100 Hz)
     filter_data = filter_data.copy().resample(rfreq)
 
     epoch_data = epoching(data=filter_data)
     myuuid = uuid.uuid4()
+
+    # PLV·wPLI 만 평균 기준 신호로 계산한다. 나머지 분석은 원래 신호(filter_data, epoch_data)를 쓴다.
+    fc_data = average_reference(filter_data)
+    fc_epoch_data = epoching(data=fc_data)
 
     #End experiment time
     trigger.append(int((epoch_data.get_data().shape[0] * (epoch_data.get_data().shape[2] / 100)) / 60))
@@ -80,19 +86,27 @@ def main_analysis(path, trigger, sleep_model=DEFAULT_SLEEP_MODEL):
 
 
     brain_topograhpy = get_psd_topography(epoch_data, myuuid, trigger)
-    brain_conn_coh = get_brain_connectivity(epoch_data, myuuid, 'wpli', trigger)
-    brain_conn_plv = get_brain_connectivity(epoch_data, myuuid, 'plv', trigger)
+    brain_conn_coh, fc_wpli = get_brain_connectivity(fc_epoch_data, myuuid, 'wpli', trigger)
+    brain_conn_plv, fc_plv = get_brain_connectivity(fc_epoch_data, myuuid, 'plv', trigger)
     brain_psd = get_psd_analysis(epoch_data)
-    brain_fronto_limbic = get_fronto_limbic_analysis(filter_data, myuuid)
+    brain_fronto_limbic = get_fronto_limbic_analysis(fc_data, myuuid)
     brain_sleep_stage = get_sleep_staging(epoch_data, ch_list, model=sleep_model)
     brain_psd_diff = get_psd_diff_analysis(epoch_data, myuuid, trigger)
-    brain_conn_diff_coh = get_diff_brain_connectivity(epoch_data, myuuid, 'wpli', trigger)
-    brain_conn_diff_plv = get_diff_brain_connectivity(epoch_data, myuuid, 'plv', trigger)
+    brain_conn_diff_coh = get_diff_brain_connectivity(fc_epoch_data, myuuid, 'wpli', trigger)
+    brain_conn_diff_plv = get_diff_brain_connectivity(fc_epoch_data, myuuid, 'plv', trigger)
     brain_faa = get_frontal_alpha_asymmetry(epoch_data, myuuid, trigger)
     brain_spectrogram = get_brain_spectrogram(filter_data, myuuid, trigger)
     brain_delta_power_topo = get_brain_delta_power_topo(epoch_data, myuuid, trigger, brain_sleep_stage['sleep_stage'])
     brain_delta_connectivity = get_brain_delta_connectivity(epoch_data, myuuid, trigger, brain_sleep_stage['sleep_stage'])
     brain_spindle_coupling = get_spindle_coupling_per_phase(filter_data, trigger, brain_sleep_stage['sleep_stage'])
+    # 영역별 FC 변화 그림. 위에서 계산한 PLV·wPLI 행렬을 그대로 쓴다. 실패하면 이 항목만 비운다 —
+    # 예외를 올리면 main.py 가 크롭 탓으로 보고 크롭 안 한 원본으로 전체 분석을 다시 돌린다.
+    try:
+        brain_regional_fc = get_regional_fc({'plv': fc_plv, 'wpli': fc_wpli},
+                                            epoch_data.ch_names, myuuid, trigger)
+    except Exception as e:
+        print(f'[REGIONAL_FC] 영역별 FC 그림 실패, 이 항목 없이 진행: {e}')
+        brain_regional_fc = {}
     # brain_pac = get_phase_amplitude_coupling(epoch_data, myuuid, trigger)
     '''
     brain_pac = {
@@ -202,5 +216,6 @@ def main_analysis(path, trigger, sleep_model=DEFAULT_SLEEP_MODEL):
         'psd_spectrogram': brain_spectrogram,
         'faa' : brain_faa,
         'spindle_coupling': brain_spindle_coupling,
+        'regional_fc': brain_regional_fc,
         #'pac' : brain_pac,
     }

@@ -7,6 +7,8 @@ import os
 import cv2
 import base64
 
+from utils.eeg.eeg_analysis.fc_window import fc_epochs
+
 def center_crop(img, dim):
     width, height = img.shape[1], img.shape[0]
 
@@ -19,6 +21,12 @@ def center_crop(img, dim):
     return crop_img
 
 def get_brain_connectivity(epoch_data, uuid, type, trigger):
+    """(그림, 행렬) 을 돌려준다.
+
+    그림: {phase: {band: base64 JPEG}}
+    행렬: {phase: {band: 채널 x 채널 FC}} — 그림에 쓴 값 그대로다. 대각선 아래(행 > 열)만
+          채워져 있고 나머지는 0 이다. 에폭이 없는 phase 는 {} 로 남는다.
+    """
     epoch_data = copy.deepcopy(epoch_data)
     eeg_info = epoch_data.info
     sfreq = eeg_info['sfreq']
@@ -30,6 +38,7 @@ def get_brain_connectivity(epoch_data, uuid, type, trigger):
     exp_names = _phase_names(n_phases)
     bands = {'delta': [0.5, 4], 'theta': [4, 8], 'alpha': [8, 12], 'beta': [12, 30], 'gamma': [30, 40], 'sigma': [12, 15]}
     files = {exp_name: {band_name: None for band_name in bands.keys()} for exp_name in exp_names}
+    conmats = {exp_name: {} for exp_name in exp_names}
 
     fc_method = type
     if(type == 'wpli'):
@@ -46,8 +55,7 @@ def get_brain_connectivity(epoch_data, uuid, type, trigger):
             for band_name in bands:
                 files[exp_names[i]][band_name] = ''
             continue
-        start = trigger[i] * 2
-        end = trigger[i+1] * 2  # 1epoch per 30s
+        start, end = fc_epochs(trigger, i)  # 녹화의 처음 30초는 빠진다
 
         sample = epoch_data[start: end, ...]
         if sample.shape[0] == 0 or sample.shape[2] == 0:
@@ -55,16 +63,13 @@ def get_brain_connectivity(epoch_data, uuid, type, trigger):
         raw = mne.EpochsArray(sample, info=eeg_info)
 
         for band_name, band_range in bands.items():
-
-            start, end = trigger[i] * 2, trigger[i+1] * 2
-            sample = epoch_data[start: end, ...]
-            raw = mne.EpochsArray(sample, info=eeg_info)
             con = spectral_connectivity_epochs(data=raw, names=raw.info['ch_names'], sfreq=sfreq,
                                                mode="multitaper",
                                                method=fc_method, fmin=band_range[0], fmax=band_range[1],
                                                faverage=True,
                                                mt_adaptive=True, n_jobs=1)
             conmat = con.get_data(output="dense")[:, :, 0]
+            conmats[exp_names[i]][band_name] = conmat
             tmp_name = os.path.join('image', dir, '{}_{}_{}.jpg'.format(uuid, exp_names[i], band_name))
             tmp_name = os.path.abspath(tmp_name)
 
@@ -90,4 +95,4 @@ def get_brain_connectivity(epoch_data, uuid, type, trigger):
             files[exp_names[i]][band_name] = im_b64
     plt.close('all')
     plt.clf()
-    return files
+    return files, conmats

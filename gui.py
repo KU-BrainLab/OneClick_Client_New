@@ -105,6 +105,7 @@ def run_analysis(args_dict, log_queue):
         # main.py 와 같은 payload 여야 한다 — 이 키가 빠져 GUI 업로드만
         # SO-Spindle Coupling 표가 비어 있었다.
         'spindle_coupling': eeg_results['spindle_coupling'],
+        'regional_fc': eeg_results['regional_fc'],
     }, cls=NpEncoder)
 
     report = eeg_results['sleep_report']

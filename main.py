@@ -274,7 +274,8 @@ if __name__ == '__main__':
            for k in DIFF_KEYS if k in eeg_results},
         'faa' : eeg_results['faa'],
         'psd_spectrogram': eeg_results['psd_spectrogram'],
-        'spindle_coupling': eeg_results['spindle_coupling']
+        'spindle_coupling': eeg_results['spindle_coupling'],
+        'regional_fc': eeg_results['regional_fc'],
     }, cls=NpEncoder)
 
     report_payload = json.dumps({

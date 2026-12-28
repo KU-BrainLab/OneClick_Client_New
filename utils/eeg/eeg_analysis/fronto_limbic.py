@@ -7,6 +7,8 @@ import os
 import networkx as nx
 import base64
 
+from utils.eeg.eeg_analysis.fc_window import SKIP_SECONDS
+
 def compute_plv(data):
     n_channels, n_samples = data.shape
     plv_matrix = np.zeros((n_channels, n_channels))
@@ -20,7 +22,6 @@ def compute_plv(data):
 
 def get_fronto_limbic_analysis(epoch_data, uuid):
     wanted_ch_list = ['F3', 'F4', 'F7', 'F8', 'Fp1', 'Fp2', 'T3', 'T4']
-    wanted_ch_indices = [2, 10, 1, 11, 0, 8, 3, 12]
     freq_bands = {
         'delta': (0.5, 4),
         'theta': (4, 8),
@@ -31,10 +32,14 @@ def get_fronto_limbic_analysis(epoch_data, uuid):
     }
 
     epoch_data = copy.deepcopy(epoch_data)
+    if epoch_data.times[-1] > SKIP_SECONDS:
+        epoch_data.crop(tmin=SKIP_SECONDS)  # 녹화의 처음 30초는 뺀다 (이유는 fc_window.py)
     result = {}
     for band_name, band_freqs in freq_bands.items():
         filtered_data = copy.deepcopy(epoch_data)
-        filtered_data = filtered_data.load_data().filter(l_freq=band_freqs[0], h_freq=band_freqs[1]).get_data()
+        filtered_data = filtered_data.load_data().filter(l_freq=band_freqs[0], h_freq=band_freqs[1])
+        # 전극은 이름으로 고른다. 번호로 적어 두면 채널 구성이 다를 때 오류 없이 다른 전극을 가리킨다.
+        filtered_data = filtered_data.get_data(picks=wanted_ch_list)
         montage = mne.channels.make_standard_montage('standard_1020')
         info = mne.create_info(wanted_ch_list, sfreq=epoch_data.info['sfreq'], ch_types='eeg')
         info.set_montage(montage)
@@ -57,7 +62,7 @@ def get_fronto_limbic_analysis(epoch_data, uuid):
 
         for i in range(len(wanted_ch_list)):
             for j in range(i + 1, len(wanted_ch_list)):
-                weight = matrix[wanted_ch_indices[i], wanted_ch_indices[j]]
+                weight = matrix[i, j]
                 G.add_edge(wanted_ch_list[i], wanted_ch_list[j], weight=weight)
 
         edges = G.edges(data=True)

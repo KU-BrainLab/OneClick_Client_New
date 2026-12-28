@@ -312,7 +312,7 @@ def get_spindle_coupling_per_phase(filter_data, trigger, sleep_stages):
 
     Parameters
     ----------
-    filter_data  : mne.io.RawArray  (100Hz, ICA cleaned)
+    filter_data  : mne.io.RawArray  (100Hz, 0.5-60Hz 필터)
     trigger      : list[int]  분 단위 경계 (end 포함, analysis.py와 동일)
     sleep_stages : list[int]  epoch별 수면단계 (0=W,1=N1,2=N2,3=N3,4=REM)
 
